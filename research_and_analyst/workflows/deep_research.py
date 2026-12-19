@@ -1,0 +1,596 @@
+from langgraph.graph import END, START, StateGraph
+from langgraph.runtime import Runtime
+from langgraph.types import Send, interrupt
+
+from research_and_analyst.research.evidence import WORD, digest, merge_sources
+from research_and_analyst.research.quality import (
+    citation_coverage,
+    render_report,
+    validate_reviews,
+)
+from research_and_analyst.schemas.research import (
+    AnalystTeam,
+    Approval,
+    ClaimReview,
+    ClaimStatus,
+    FactCheck,
+    ReportOutline,
+    ReportReview,
+    ReportSection,
+    ResearchCritique,
+    ResearchPlan,
+)
+from research_and_analyst.workflows.analyst_subgraph import build_analyst_graph
+from research_and_analyst.workflows.batching import token_batches
+from research_and_analyst.workflows.state import ResearchContext, ResearchState
+
+
+def plan_research(state: ResearchState, runtime: Runtime[ResearchContext]):
+    ctx = runtime.context
+    plan = ctx.model.ask(
+        "planner",
+        ResearchPlan,
+        {
+            "topic": state["topic"],
+            "instructions": state.get("instructions", ""),
+            "mode": state["mode"],
+            "analyst_limit": ctx.budget.limits.analysts,
+            "prior_plan": state.get("plan"),
+            "human_feedback": state.get("feedback") or "Use the original request.",
+        },
+        ctx.budget,
+    )
+    return {"plan": plan.model_dump(), "usage": ctx.budget.snapshot()}
+
+
+def assign_analysts(state: ResearchState, runtime: Runtime[ResearchContext]):
+    ctx = runtime.context
+    team = ctx.model.ask(
+        "analysts",
+        AnalystTeam,
+        {
+            "plan": state["plan"],
+            "feedback": state.get("feedback", ""),
+            "analyst_count": ctx.budget.limits.analysts,
+        },
+        ctx.budget,
+    )
+    return {
+        "analysts": [
+            member.model_dump()
+            for member in team.analysts[: ctx.budget.limits.analysts]
+        ],
+        "usage": ctx.budget.snapshot(),
+    }
+
+
+def plan_approval(state: ResearchState, runtime: Runtime[ResearchContext]):
+    ctx = runtime.context
+    if not ctx.budget.limits.require_approval:
+        return {}
+    answer = Approval.model_validate(
+        interrupt(
+            {"stage": "plan", "plan": state["plan"], "analysts": state["analysts"]}
+        )
+    )
+    if answer.action == "reject":
+        return {"rejected": True, "last_decision_id": answer.decision_id}
+    current = {
+        "feedback": answer.feedback,
+        "last_decision_id": answer.decision_id,
+        "regenerate_plan": answer.action == "regenerate",
+        "manual_plan": False,
+    }
+    if answer.plan:
+        current["plan"] = answer.plan.model_dump()
+        current["manual_plan"] = True
+    if answer.analysts:
+        current["analysts"] = [
+            member.model_dump()
+            for member in answer.analysts[: ctx.budget.limits.analysts]
+        ]
+    return current
+
+
+def after_plan(state: ResearchState):
+    if state.get("rejected"):
+        return END
+    if state.get("regenerate_plan"):
+        return "plan_research"
+    if state.get("feedback") and not state.get("manual_plan"):
+        return "revise_plan"
+    return "supervise"
+
+
+def revise_plan(state: ResearchState, runtime: Runtime[ResearchContext]):
+    ctx = runtime.context
+    plan = ctx.model.ask(
+        "planner",
+        ResearchPlan,
+        {
+            "topic": state["topic"],
+            "original_plan": state["plan"],
+            "approved_analysts": state["analysts"],
+            "instructions": state.get("instructions", ""),
+            "human_feedback": state["feedback"],
+            "mode": state["mode"],
+        },
+        ctx.budget,
+    )
+    return {"plan": plan.model_dump(), "usage": ctx.budget.snapshot()}
+
+
+def supervise(state: ResearchState, runtime: Runtime[ResearchContext]):
+    return {
+        "iteration": state.get("iteration", 0) + 1,
+        "usage": runtime.context.budget.snapshot(),
+    }
+
+
+def dispatch(state: ResearchState):
+    gaps = state.get("critique", {}).get("missing_questions", [])
+    analysts = state["analysts"]
+    if state["iteration"] > 1:
+        gap_terms = set(WORD.findall(" ".join(gaps).lower()))
+
+        def relevance(assignment):
+            terms = set(WORD.findall(" ".join(assignment["questions"]).lower()))
+            return len(gap_terms & terms)
+
+        analysts = sorted(analysts, key=relevance, reverse=True)[:2]
+    guidance = state.get("revision_feedback") or (
+        state.get("feedback") if state.get("manual_plan") else ""
+    )
+    focus = (
+        [guidance, *gaps]
+        if guidance and guidance not in {"research", "approve"}
+        else gaps
+    )
+    return [
+        Send(
+            "research_analyst",
+            {
+                "assignment": assignment,
+                "branch_mode": state["mode"],
+                "focus_questions": focus,
+                "prior_claims": [
+                    item["statement"] for item in state.get("claims", [])[:4]
+                ],
+                "branch_iteration": state["iteration"],
+                "research_scope": state["plan"]["scope"],
+            },
+        )
+        for assignment in analysts
+    ]
+
+
+def aggregate(state: ResearchState, runtime: Runtime[ResearchContext]):
+    sources: list[dict] = []
+    all_passages = {}
+    all_claims = {}
+    queries = []
+    for batch in state["batches"]:
+        sources = merge_sources(sources, batch["sources"])
+        all_passages.update({item["id"]: item for item in batch["passages"]})
+        queries.extend(batch["queries"])
+        for claim in batch["findings"]["claims"]:
+            identifier = (
+                f"C-{digest(' '.join(claim['statement'].casefold().split()))[:16]}"
+            )
+            current = all_claims.setdefault(
+                identifier, claim | {"id": identifier, "evidence_ids": []}
+            )
+            current["evidence_ids"] = list(
+                dict.fromkeys(current["evidence_ids"] + claim["evidence_ids"])
+            )[:8]
+    source_ids = {source["id"] for source in sources}
+    passages = {
+        key: value
+        for key, value in all_passages.items()
+        if value["source_id"] in source_ids
+    }
+    claims = []
+    for claim in all_claims.values():
+        claim["evidence_ids"] = [
+            reference for reference in claim["evidence_ids"] if reference in passages
+        ]
+        if claim["evidence_ids"]:
+            claims.append(claim)
+    claims.sort(
+        key=lambda claim: (
+            -len({passages[p]["source_id"] for p in claim["evidence_ids"]}),
+            claim["id"],
+        )
+    )
+    return {
+        "sources": sources,
+        "passages": list(passages.values()),
+        "claims": claims[:20],
+        "queried": sorted(set(queries)),
+        "usage": runtime.context.budget.snapshot(),
+    }
+
+
+def critique(state: ResearchState, runtime: Runtime[ResearchContext]):
+    ctx = runtime.context
+    if not state["claims"]:
+        result = ResearchCritique(
+            missing_questions=[
+                item["question"] for item in state["plan"]["questions"][:6]
+            ],
+            possible_contradictions=[],
+        )
+    else:
+        claims = [
+            {
+                "id": item["id"],
+                "statement": item["statement"][:300],
+                "evidence_count": len(item["evidence_ids"]),
+            }
+            for item in state["claims"]
+        ]
+
+        def payload(group):
+            return {
+                "objective": state["plan"]["objective"],
+                "questions": state["plan"]["questions"],
+                "claims": group,
+            }
+
+        # Preserve a global view when compact claim previews fit one request.
+        for length in (150, 75):
+            if ctx.model.fits_payload("critic", ResearchCritique, payload(claims)):
+                break
+            claims = [
+                item | {"statement": item["statement"][:length]} for item in claims
+            ]
+        reviews = [
+            ctx.model.ask("critic", ResearchCritique, payload(group), ctx.budget)
+            for group in token_batches(
+                claims,
+                lambda group: ctx.model.fits_payload(
+                    "critic", ResearchCritique, payload(group)
+                ),
+            )
+        ]
+        # Preserve possible gaps conservatively when several batches are needed.
+        missing = list(
+            dict.fromkeys(
+                question for review in reviews for question in review.missing_questions
+            )
+        )[:6]
+        result = ResearchCritique(
+            missing_questions=missing,
+            possible_contradictions=list(
+                dict.fromkeys(
+                    item
+                    for review in reviews
+                    for item in review.possible_contradictions
+                )
+            )[:6],
+        )
+    return {"critique": result.model_dump(), "usage": ctx.budget.snapshot()}
+
+
+def after_critique(state: ResearchState, runtime: Runtime[ResearchContext]):
+    limits = runtime.context.budget.limits
+    if (
+        state["critique"]["missing_questions"]
+        and state["iteration"] < limits.iterations
+        and state["usage"].get("tool_calls", 0) < limits.tool_calls
+    ):
+        return "supervise"
+    return "fact_check"
+
+
+def fact_check(state: ResearchState, runtime: Runtime[ResearchContext]):
+    ctx = runtime.context
+    passages = {item["id"]: item for item in state["passages"]}
+    adjudications = []
+    claims = state["claims"]
+
+    def evidence_for(group):
+        return list(
+            {
+                key: passages[key]
+                for claim in group
+                for key in claim["evidence_ids"][:4]
+            }.values()
+        )
+
+    def payload(group):
+        return {"claims": group, "passages": evidence_for(group)}
+
+    def fits(group):
+        return ctx.model.fits_payload("fact_check", FactCheck, payload(group))
+
+    regular = []
+    oversized = []
+    for claim in claims:
+        (regular if fits([claim]) else oversized).append(claim)
+
+    for group in token_batches(regular, fits, maximum=2):
+        evidence = evidence_for(group)
+        reviewed = ctx.model.ask("fact_check", FactCheck, payload(group), ctx.budget)
+        adjudications.extend(
+            validate_reviews(
+                group,
+                reviewed.reviews,
+                evidence,
+                state["sources"],
+                cross_verify=state["mode"] != "quick",
+            )
+        )
+
+    for claim in oversized:
+        evidence = evidence_for([claim])
+        partial_reviews = []
+
+        def partial_payload(group, claim=claim):
+            return {
+                "claims": [claim | {"evidence_ids": [p["id"] for p in group]}],
+                "passages": group,
+            }
+
+        for group in token_batches(
+            evidence,
+            lambda group: ctx.model.fits_payload(
+                "fact_check", FactCheck, partial_payload(group)
+            ),
+        ):
+            reviewed = ctx.model.ask(
+                "fact_check", FactCheck, partial_payload(group), ctx.budget
+            )
+            partial_reviews.extend(
+                validate_reviews(
+                    [claim],
+                    reviewed.reviews,
+                    group,
+                    state["sources"],
+                    cross_verify=False,
+                )
+            )
+        supporting = list(
+            dict.fromkeys(
+                key for review in partial_reviews for key in review["supporting_ids"]
+            )
+        )[:8]
+        conflicting = list(
+            dict.fromkeys(
+                key for review in partial_reviews for key in review["conflicting_ids"]
+            )
+        )[:8]
+        statuses = {review["status"] for review in partial_reviews}
+        if conflicting:
+            status = ClaimStatus.CONTRADICTED
+        elif supporting and ClaimStatus.SUPPORTED in statuses:
+            status = ClaimStatus.SUPPORTED
+        elif supporting:
+            status = ClaimStatus.PARTIAL
+        elif statuses == {ClaimStatus.UNSUPPORTED}:
+            status = ClaimStatus.UNSUPPORTED
+        else:
+            status = ClaimStatus.INSUFFICIENT
+        combined = ClaimReview(
+            claim_id=claim["id"],
+            status=status,
+            supporting_ids=supporting,
+            conflicting_ids=conflicting,
+            explanation=" ".join(review["explanation"] for review in partial_reviews)[
+                :1400
+            ]
+            or "No evidence assessment was returned.",
+        )
+        adjudications.extend(
+            validate_reviews(
+                [claim],
+                [combined],
+                evidence,
+                state["sources"],
+                cross_verify=state["mode"] != "quick",
+            )
+        )
+
+    by_claim = {review["claim_id"]: review for review in adjudications}
+    return {
+        "reviews": [by_claim[claim["id"]] for claim in claims],
+        "usage": ctx.budget.snapshot(),
+    }
+
+
+def findings_approval(state: ResearchState, runtime: Runtime[ResearchContext]):
+    if not runtime.context.budget.limits.review_findings:
+        return {}
+    choice = Approval.model_validate(
+        interrupt(
+            {
+                "stage": "findings",
+                "reviews": state["reviews"],
+                "claims": state["claims"],
+                "open_questions": state["critique"]["missing_questions"],
+            }
+        )
+    )
+    if choice.action == "reject":
+        return {"rejected": True, "last_decision_id": choice.decision_id}
+    return {
+        "revision_feedback": choice.feedback,
+        "feedback": choice.action,
+        "last_decision_id": choice.decision_id,
+    }
+
+
+def after_findings(state: ResearchState, runtime: Runtime[ResearchContext]):
+    limits = runtime.context.budget.limits
+    if state.get("rejected"):
+        return END
+    if (
+        state.get("feedback") == "research"
+        and state["iteration"] < limits.iterations
+        and state["usage"].get("tool_calls", 0) < limits.tool_calls
+    ):
+        return "supervise"
+    return "write_report"
+
+
+def write_report(state: ResearchState, runtime: Runtime[ResearchContext]):
+    ctx = runtime.context
+    supported = {
+        row["claim_id"] for row in state["reviews"] if row["status"] == "supported"
+    }
+    claims = [
+        {"id": row["id"], "statement": row["statement"][:350]}
+        for row in state["claims"]
+        if row["id"] in supported
+    ]
+
+    def payload(group):
+        return {
+            "objective": state["plan"]["objective"],
+            "claims": group,
+            "revision_feedback": state.get("revision_feedback", ""),
+        }
+
+    title = state["topic"]
+    sections = {}
+    for group in token_batches(
+        claims,
+        lambda group: ctx.model.fits_payload("writer", ReportOutline, payload(group)),
+    ):
+        fragment = ctx.model.ask("writer", ReportOutline, payload(group), ctx.budget)
+        if not sections:
+            title = fragment.title
+        allowed = {claim["id"] for claim in group}
+        for section in fragment.sections:
+            key = section.title.casefold().strip()
+            existing = sections.setdefault(
+                key, {"title": section.title, "claim_ids": []}
+            )
+            existing["claim_ids"] = list(
+                dict.fromkeys(
+                    existing["claim_ids"]
+                    + [cid for cid in section.claim_ids if cid in allowed]
+                )
+            )[:20]
+    combined_sections = [
+        ReportSection.model_validate(section)
+        for section in sections.values()
+        if section["claim_ids"]
+    ][:10]
+    outline = (
+        ReportOutline(title=title, sections=combined_sections)
+        if combined_sections
+        else None
+    )
+    return {
+        "final_report": render_report(state, outline),
+        "usage": ctx.budget.snapshot(),
+    }
+
+
+def evaluate(state: ResearchState, runtime: Runtime[ResearchContext]):
+    ctx = runtime.context
+    coverage = citation_coverage(state["reviews"])
+    evaluation = {
+        "citation_coverage": coverage,
+        "claim_count": len(state["claims"]),
+        "source_count": len(state["sources"]),
+        "type": "heuristic_and_reference_free",
+    }
+    issues = []
+    if coverage < ctx.budget.limits.minimum_coverage or not state["claims"]:
+        issues.append("Verified citation coverage is below the configured target.")
+    if state["critique"]["missing_questions"]:
+        issues.append("The research has open questions.")
+    if any(review["status"] == "contradicted" for review in state["reviews"]):
+        issues.append("The research contains unresolved contradictions.")
+    judge_issues = []
+    if state["claims"]:
+        excerpt = state["final_report"][:4500]
+        payload = {
+            "objective": state["plan"]["objective"],
+            "report_excerpt": excerpt,
+            "coverage": coverage,
+            "open_questions": state["critique"]["missing_questions"],
+        }
+        while excerpt and not ctx.model.fits_payload("reviewer", ReportReview, payload):
+            excerpt = excerpt[: len(excerpt) // 2]
+            payload["report_excerpt"] = excerpt
+        judge = ctx.model.ask(
+            "reviewer",
+            ReportReview,
+            payload,
+            ctx.budget,
+        )
+        evaluation.update(judge.model_dump(exclude={"issues"}))
+        judge_issues = judge.issues
+    evaluation.update(
+        issues=issues + judge_issues, needs_review=bool(issues or judge_issues)
+    )
+    return {"evaluation": evaluation, "usage": ctx.budget.snapshot()}
+
+
+def revision_route(state: ResearchState, runtime: Runtime[ResearchContext]):
+    return (
+        "revise_report"
+        if state["evaluation"]["needs_review"]
+        and state.get("revision", 0) < runtime.context.budget.limits.revisions
+        and state["evaluation"].get("readability", 1) < 0.8
+        else END
+    )
+
+
+def revise_report(state: ResearchState):
+    feedback = "\n".join(
+        filter(
+            None,
+            [
+                state.get("revision_feedback", ""),
+                " ".join(state["evaluation"]["issues"]),
+            ],
+        )
+    )
+    return {
+        "revision": state.get("revision", 0) + 1,
+        "revision_feedback": feedback[:1400],
+    }
+
+
+def build_research_graph(checkpointer):
+    graph = StateGraph(ResearchState, context_schema=ResearchContext)
+    nodes = (
+        plan_research,
+        assign_analysts,
+        plan_approval,
+        revise_plan,
+        supervise,
+        aggregate,
+        critique,
+        fact_check,
+        findings_approval,
+        write_report,
+        evaluate,
+        revise_report,
+    )
+    for node in nodes:
+        graph.add_node(node)
+    graph.add_node("research_analyst", build_analyst_graph())
+    graph.add_edge(START, "plan_research")
+    graph.add_edge("plan_research", "assign_analysts")
+    graph.add_edge("assign_analysts", "plan_approval")
+    graph.add_conditional_edges(
+        "plan_approval", after_plan, ["plan_research", "revise_plan", "supervise", END]
+    )
+    graph.add_edge("revise_plan", "supervise")
+    graph.add_conditional_edges("supervise", dispatch, ["research_analyst"])
+    graph.add_edge("research_analyst", "aggregate")
+    graph.add_edge("aggregate", "critique")
+    graph.add_conditional_edges("critique", after_critique, ["supervise", "fact_check"])
+    graph.add_edge("fact_check", "findings_approval")
+    graph.add_conditional_edges(
+        "findings_approval", after_findings, ["supervise", "write_report", END]
+    )
+    graph.add_edge("write_report", "evaluate")
+    graph.add_conditional_edges("evaluate", revision_route, ["revise_report", END])
+    graph.add_edge("revise_report", "write_report")
+    return graph.compile(checkpointer=checkpointer)
