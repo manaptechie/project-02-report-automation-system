@@ -1,27 +1,30 @@
+"""Create the FastAPI application, initialize resources and serve the React Workbench."""
+
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from uuid import uuid4
 
-from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from fastapi.templating import Jinja2Templates
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from research_and_analyst.api.routes.report_routes import router as legacy_router
 from research_and_analyst.api.routes.v1 import router as api_router
 from research_and_analyst.api.security import RateLimiter
-from research_and_analyst.api.services.report_service import ResearchConflict
-from research_and_analyst.config.settings import PACKAGE, ROOT, Settings, get_settings
+from research_and_analyst.api.services.research_service import ResearchConflict
+from research_and_analyst.config.settings import ROOT, Settings, get_settings
 from research_and_analyst.database.db_config import initialize_database
 from research_and_analyst.logger import GLOBAL_LOGGER
 from research_and_analyst.workers.tasks import BackgroundResearch, apply_retention
 
 
 class WorkbenchFiles(StaticFiles):
+    """Serve the React build and support client-side navigation."""
+
     async def get_response(self, path, scope):
+        """Return a static file or the React entry point for an HTML navigation request."""
         try:
             return await super().get_response(path, scope)
         except StarletteHTTPException as exc:
@@ -36,9 +39,15 @@ class WorkbenchFiles(StaticFiles):
             return await super().get_response("index.html", scope)
 
 
+def exceeds_upload_limit(length: str, maximum: int) -> bool:
+    """Reject missing, invalid or oversized upload content lengths."""
+    return not length.isdecimal() or len(length) > 8 or int(length) > maximum
+
+
 def create_app(
     settings: Settings | None = None, *, sessions=None, publisher=None
 ) -> FastAPI:
+    """Construct an application with configurable database and job dispatch dependencies."""
     config = settings or get_settings()
 
     @asynccontextmanager
@@ -62,11 +71,16 @@ def create_app(
 
     app = FastAPI(title="Research Report Generator", lifespan=lifespan)
     frontend = ROOT / "frontend" / "dist"
-    app.state.frontend_available = (frontend / "index.html").is_file()
-    app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
-    app.state.templates = Jinja2Templates(directory=PACKAGE / "api" / "templates")
-    app.include_router(legacy_router)
+    frontend_available = (frontend / "index.html").is_file()
     app.include_router(api_router)
+
+    @app.get("/", include_in_schema=False)
+    def workbench():
+        if not frontend_available:
+            raise HTTPException(
+                503, "Frontend build missing. Run npm --prefix frontend run build."
+            )
+        return RedirectResponse("/app/", status_code=303)
 
     @app.exception_handler(ResearchConflict)
     def research_conflict(request: Request, error: ResearchConflict):
@@ -80,10 +94,18 @@ def create_app(
         if (
             request.url.path.endswith("/sources/upload")
             and request.method == "POST"
-            and (not length.isdecimal() or len(length) > 8 or int(length) > 4_032_000)
+            and exceeds_upload_limit(length, 4_032_000)
         ):
             response = JSONResponse(
                 {"detail": "Documents must be smaller than 4 MB."}, status_code=413
+            )
+        elif (
+            request.url.path == "/api/v1/auth/me/photo"
+            and request.method == "PUT"
+            and exceeds_upload_limit(length, 5 * 1024 * 1024 + 65536)
+        ):
+            response = JSONResponse(
+                {"detail": "Profile photo must be 5 MB or smaller."}, status_code=413
             )
         elif (
             request.method in {"POST", "PATCH", "PUT", "DELETE"}
@@ -124,7 +146,7 @@ def create_app(
             return JSONResponse({"status": "unavailable"}, status_code=503)
         return {"status": "ready"}
 
-    if app.state.frontend_available:
+    if frontend_available:
         app.mount(
             "/app", WorkbenchFiles(directory=frontend, html=True), name="frontend"
         )
